@@ -1,0 +1,403 @@
+---
+# Initialize Vault, store unseal keys in Swarm secrets, configure AppRole for Vault Agent,
+# and store role_id + secret_id as Swarm secrets.
+#
+#   cp ansible/inventory/hosts.example.yml ansible/inventory/hosts.yml
+#   ansible-playbook -i ansible/inventory/hosts.yml ansible/playbooks/bootstrap.yml
+#
+# When Vault is already initialized, set vault_root_token in inventory/group_vars/all.yml or -e.
+# Vars load from ansible/inventory/group_vars/ (see ansible.cfg). Run from repo root.
+
+- name: Initialize and unseal HashiCorp Vault
+  hosts: vault
+  tasks:
+    - name: Wait for Vault API (deploy stack first if this times out)
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/health"
+        method: GET
+        status_code:
+          - 200
+          - 429
+          - 501
+          - 503
+      register: vault_health
+      until: vault_health.status is defined and (vault_health.status | int) > 0
+      retries: 30
+      delay: 2
+      failed_when: false
+
+    - name: Require Vault stack reachable before bootstrap
+      ansible.builtin.fail:
+        msg: |
+          Cannot reach {{ vault_addr }} (connection refused or timeout).
+
+          Deploy Vault and wait for 1/1 replica:
+            docker stack deploy -c docker-compose.yml vault
+            docker stack services vault
+            docker service ps vault_vault-1
+
+          Node label vault=ok is required (see README §1).
+      when: vault_health.status | default(-1) | int < 0
+
+    - name: Initialize Vault if not initialized
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/init"
+        method: PUT
+        body_format: json
+        body:
+          secret_shares: "{{ key_shares }}"
+          secret_threshold: "{{ key_threshold }}"
+        status_code: 200
+      register: vault_init
+      when: vault_health.status == 501
+      no_log: true
+
+    - name: Display all Vault init data for manual backup
+      ansible.builtin.pause:
+        prompt: |
+          === ONE-TIME VAULT INIT BACKUP (COPY ALL VALUES NOW) ===
+          Root Token:
+          {{ vault_init.json.root_token }}
+
+          Unseal Keys (base64):
+          {% for key in vault_init.json.keys_base64 | default([]) %}
+            Key {{ loop.index }}: {{ key }}
+          {% endfor %}
+
+          Raw Keys:
+          {% for key in vault_init.json['keys'] | default([]) %}
+            Raw {{ loop.index }}: {{ key }}
+          {% endfor %}
+          =========================================================
+          Save your backup safely, then press ENTER to continue
+      when:
+        - vault_init is defined
+        - not (vault_init.skipped | default(false))
+        - vault_init.json is defined
+
+    - name: Unseal Vault using generated keys
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/unseal"
+        method: PUT
+        body_format: json
+        body:
+          key: "{{ item }}"
+        status_code: 200
+      loop: "{{ (vault_init.json.keys_base64 | default([]))[:key_threshold] }}"
+      when:
+        - vault_init is defined
+        - not (vault_init.skipped | default(false))
+        - vault_init.json is defined
+        - vault_init.json['keys_base64'] is defined
+      no_log: true
+
+    - name: Unseal Vault with operator-supplied base64 keys
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/unseal"
+        method: PUT
+        body_format: json
+        body:
+          key: "{{ item }}"
+        status_code: 200
+      loop: "{{ (vault_unseal_keys_b64 | default([]))[:key_threshold] }}"
+      when:
+        - vault_health.status == 503
+        - vault_unseal_keys_b64 | default([]) | length >= key_threshold
+      no_log: true
+
+    - name: Refresh Vault health after unseal attempts
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/health"
+        method: GET
+        status_code:
+          - 200
+          - 429
+          - 501
+          - 503
+      register: vault_health_effective
+
+    - name: Abort when Vault remains sealed
+      ansible.builtin.fail:
+        msg: |
+          Vault is initialized but sealed (HTTP 503). Init only runs on HTTP 501.
+
+          Often vault_vault_data was not deleted: `docker volume rm` fails if the stack
+          is still draining or a container still references the volume. Use the reset
+          helper (waits, removes stale containers, then wipes the volume):
+
+            ./scripts/reset-vault-data.sh
+            ansible-playbook ansible/playbooks/bootstrap.yml
+
+          If you saved unseal keys, set vault_unseal_keys_b64 in
+          ansible/inventory/group_vars/all.yml and re-run (plus vault_root_token for AppRole).
+      when: vault_health_effective.status == 503
+
+    - name: Expose unseal keys to Swarm manager play
+      ansible.builtin.set_fact:
+        vault_keys_b64: "{{ vault_init.json['keys_base64'] | default([]) }}"
+      when:
+        - vault_init is defined
+        - not (vault_init.skipped | default(false))
+        - vault_init.json is defined
+      no_log: true
+
+    - name: Expose operator unseal keys to Swarm manager play
+      ansible.builtin.set_fact:
+        vault_keys_b64: "{{ vault_unseal_keys_b64 | default([]) }}"
+      when:
+        - vault_unseal_keys_b64 | default([]) | length > 0
+        - hostvars[inventory_hostname].vault_keys_b64 is not defined
+      no_log: true
+
+- name: Store Vault unseal keys in Docker Swarm secrets
+  hosts: swarm_managers[0]
+  vars:
+    vault_host: "{{ groups['vault'][0] }}"
+    keys_b64: "{{ hostvars[vault_host].vault_keys_b64 | default([]) }}"
+  tasks:
+    - name: Create Swarm secrets for each Vault unseal key
+      ansible.builtin.shell: |
+        set -euo pipefail
+        name="vault_unseal_key_{{ idx + 1 }}"
+        if docker secret inspect "$name" >/dev/null 2>&1; then
+          docker secret rm "$name"
+          echo replaced
+        else
+          echo created
+        fi
+        printf '%s' "$KEY_DATA" | docker secret create "$name" -
+      args:
+        executable: /bin/bash
+      environment:
+        KEY_DATA: "{{ item }}"
+      register: unseal_swarm_secret
+      changed_when: unseal_swarm_secret.stdout is search('created|replaced')
+      loop: "{{ keys_b64 }}"
+      loop_control:
+        index_var: idx
+        label: "vault_unseal_key_{{ idx + 1 }}"
+      when: keys_b64 | length > 0
+      no_log: true
+
+- name: Configure Vault AppRole for agent authentication
+  hosts: vault
+  vars:
+    agent_policy_hcl: "{{ lookup('file', playbook_dir + '/../files/agent-policy.hcl') }}"
+  tasks:
+    - name: Resolve bootstrap root token
+      ansible.builtin.set_fact:
+        vault_bootstrap_token: >-
+          {{
+            vault_init.json.root_token | default('')
+            if (
+              vault_init is defined
+              and not (vault_init.skipped | default(false))
+              and vault_init.json is defined
+            )
+            else (vault_root_token | default(''))
+          }}
+      no_log: true
+
+    - name: Require root token when Vault was already initialized
+      ansible.builtin.fail:
+        msg: |
+          No root token for this run. Init was skipped (Vault already initialized).
+
+          Set vault_root_token in ansible/inventory/group_vars/all.yml or
+            ansible-playbook … -e vault_root_token=hvs.…
+
+          If you lost the root token after a failed bootstrap, reset storage (see sealed-Vault
+          message in the first play) and run bootstrap again on a fresh volume.
+      when: vault_bootstrap_token | length == 0
+
+    - name: Assert Vault is unsealed
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/health"
+        method: GET
+        status_code: 200
+
+    - name: Enable KV secrets engine v2 at secret/
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/mounts/secret"
+        method: POST
+        headers:
+          X-Vault-Token: "{{ vault_bootstrap_token }}"
+        body_format: json
+        body:
+          type: kv
+          options:
+            version: "2"
+        status_code:
+          - 204
+          - 400
+      register: kv_enable
+      failed_when:
+        - kv_enable.status == 400
+        - "'path is already in use' not in (kv_enable.json.errors | default([]) | join(' '))"
+
+    - name: Enable AppRole auth
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/auth/approle"
+        method: POST
+        headers:
+          X-Vault-Token: "{{ vault_bootstrap_token }}"
+        body_format: json
+        body:
+          type: approle
+        status_code:
+          - 204
+          - 400
+      register: approle_enable
+      failed_when:
+        - approle_enable.status == 400
+        - "'path is already in use' not in (approle_enable.json.errors | default([]) | join(' '))"
+
+    - name: Install agent ACL policy
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/policies/acl/{{ vault_agent_policy_name }}"
+        method: PUT
+        headers:
+          X-Vault-Token: "{{ vault_bootstrap_token }}"
+        body_format: json
+        body:
+          policy: "{{ agent_policy_hcl }}"
+        status_code: 204
+
+    - name: Configure AppRole for Vault Agent
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/auth/approle/role/{{ vault_approle_name }}"
+        method: POST
+        headers:
+          X-Vault-Token: "{{ vault_bootstrap_token }}"
+        body_format: json
+        body:
+          token_policies: "{{ vault_agent_policy_name }}"
+          token_ttl: 1h
+          token_max_ttl: 24h
+          secret_id_ttl: 0
+          secret_id_num_uses: 0
+        status_code: 204
+
+    - name: Read AppRole role_id
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/auth/approle/role/{{ vault_approle_name }}/role-id"
+        method: GET
+        headers:
+          X-Vault-Token: "{{ vault_bootstrap_token }}"
+        status_code: 200
+      register: approle_role_id
+      no_log: true
+
+    - name: Issue AppRole secret_id
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/auth/approle/role/{{ vault_approle_name }}/secret-id"
+        method: POST
+        headers:
+          X-Vault-Token: "{{ vault_bootstrap_token }}"
+        body_format: json
+        body: {}
+        status_code: 200
+      register: approle_secret_id
+      no_log: true
+
+    - name: Expose AppRole credentials to Swarm manager play
+      ansible.builtin.set_fact:
+        vault_agent_role_id: "{{ approle_role_id.json.data.role_id }}"
+        vault_agent_secret_id: "{{ approle_secret_id.json.data.secret_id }}"
+      no_log: true
+
+- name: Store Vault Agent AppRole credentials in Docker Swarm secrets
+  hosts: swarm_managers[0]
+  vars:
+    vault_agent_stack_name: vault-agent
+    vault_host: "{{ groups['vault'][0] }}"
+    agent_role_id: "{{ hostvars[vault_host].vault_agent_role_id | default('') }}"
+    agent_secret_id: "{{ hostvars[vault_host].vault_agent_secret_id | default('') }}"
+  tasks:
+    - name: Remove vault-agent stack so AppRole secrets can be replaced
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if docker stack ls | awk 'NR>1 {print $1}' | grep -qx '{{ vault_agent_stack_name }}'; then
+          docker stack rm '{{ vault_agent_stack_name }}'
+          echo removed
+        else
+          echo absent
+        fi
+      args:
+        executable: /bin/bash
+      register: vault_agent_stack_remove
+      changed_when: "'removed' in vault_agent_stack_remove.stdout"
+      when: agent_role_id | length > 0 or agent_secret_id | length > 0
+
+    - name: Wait until vault-agent stack is fully removed
+      ansible.builtin.shell: |
+        docker stack ls | awk 'NR>1 {print $1}' | grep -qx '{{ vault_agent_stack_name }}' && exit 1 || exit 0
+      args:
+        executable: /bin/bash
+      register: vault_agent_stack_wait
+      until: vault_agent_stack_wait.rc == 0
+      retries: 45
+      delay: 2
+      changed_when: false
+      when: agent_role_id | length > 0 or agent_secret_id | length > 0
+
+    - name: Create Swarm secrets for Vault Agent AppRole
+      ansible.builtin.shell: |
+        set -euo pipefail
+        name="{{ item.name }}"
+        if docker secret inspect "$name" >/dev/null 2>&1; then
+          if ! docker secret rm "$name"; then
+            echo "secret $name is still in use — run: docker stack rm vault-agent" >&2
+            exit 1
+          fi
+          echo replaced
+        else
+          echo created
+        fi
+        printf '%s' "$KEY_DATA" | docker secret create "$name" -
+      args:
+        executable: /bin/bash
+      environment:
+        KEY_DATA: "{{ item.data }}"
+      register: approle_swarm_secret
+      changed_when: approle_swarm_secret.stdout is search('created|replaced')
+      loop:
+        - name: vault_role_id
+          data: "{{ agent_role_id }}"
+        - name: vault_secret_id
+          data: "{{ agent_secret_id }}"
+      when: item.data | length > 0
+      no_log: true
+
+    - name: Reminder to redeploy vault-agent after bootstrap
+      ansible.builtin.debug:
+        msg: >-
+          AppRole Swarm secrets updated. Redeploy the agent:
+          docker stack deploy -c docker-compose.agent.yml {{ vault_agent_stack_name }}
+      when: agent_role_id | length > 0 or agent_secret_id | length > 0
+
+- name: Enable Vault auto-unseal on restart
+  hosts: swarm_managers[0]
+  vars:
+    vault_compose_file: "{{ playbook_dir }}/../../docker-compose.yml"
+    vault_host: "{{ groups['vault'][0] }}"
+    keys_b64: "{{ hostvars[vault_host].vault_keys_b64 | default([]) }}"
+  tasks:
+    - name: Redeploy Vault stack with unseal entrypoint (docker-compose.yml)
+      ansible.builtin.command:
+        argv:
+          - docker
+          - stack
+          - deploy
+          - -c
+          - "{{ vault_compose_file }}"
+          - vault
+      when: keys_b64 | length > 0
+      changed_when: true
+
+    - name: Note after auto-unseal redeploy
+      ansible.builtin.debug:
+        msg: >-
+          Vault now unseals on restart using Swarm secrets vault_unseal_key_*.
+          Restart test: docker service update --force vault_vault-1
+      when: keys_b64 | length > 0

@@ -1,0 +1,45 @@
+# Vault Agent on Swarm — deploy after ansible bootstrap created Swarm secrets.
+#   docker stack deploy -c docker-compose.agent.yml vault-agent
+version: "3.8"
+
+services:
+  vault-agent:
+    image: hashicorp/vault:1.18
+    command: ["vault", "agent", "-config=/vault/config/agent.hcl"]
+    hostname: vault-agent
+    configs:
+      - source: vault_agent_config
+        target: /vault/config/agent.hcl
+    secrets:
+      - source: vault_role_id
+        target: vault_role_id
+      - source: vault_secret_id
+        target: vault_secret_id
+    # Official image runs as uid 100 (vault); named volumes are root-owned → permission denied.
+    tmpfs:
+      - /vault/secrets:uid=100,gid=1000,mode=0750
+    networks:
+      - vault_net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.vault == ok
+      restart_policy:
+        condition: any
+        delay: 5s
+
+configs:
+  vault_agent_config:
+    file: ./agent.hcl
+
+secrets:
+  vault_role_id:
+    external: true
+  vault_secret_id:
+    external: true
+
+networks:
+  vault_net:
+    external: true
+    name: vault_vault_net

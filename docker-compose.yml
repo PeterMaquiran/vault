@@ -1,0 +1,81 @@
+# Vault with auto-unseal on restart (Swarm secrets vault_unseal_key_* from Ansible bootstrap).
+# Requires secrets to exist before deploy — use docker-compose.init.yml for a fresh 501 init.
+version: "3.8"
+
+services:
+  vault-1:
+    image: hashicorp/vault:1.18
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/vault/config/vault-entrypoint.sh"]
+    hostname: vault-1
+    networks:
+      - vault_net
+    ports:
+      - target: 8200
+        published: 8200
+        protocol: tcp
+        mode: ingress
+    configs:
+      - source: vault_config
+        target: /vault/config/vault.hcl
+      - source: vault_entrypoint
+        target: /vault/config/vault-entrypoint.sh
+        mode: 0555
+    secrets:
+      - source: vault_unseal_key_1
+        target: vault_unseal_key_1
+        uid: "100"
+        gid: "1000"
+        mode: 0440
+      - source: vault_unseal_key_2
+        target: vault_unseal_key_2
+        uid: "100"
+        gid: "1000"
+        mode: 0440
+      - source: vault_unseal_key_3
+        target: vault_unseal_key_3
+        uid: "100"
+        gid: "1000"
+        mode: 0440
+    volumes:
+      - vault_data:/vault/file
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null",
+             "http://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    stop_grace_period: 30s
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.vault == ok
+      restart_policy:
+        condition: any
+        delay: 5s
+
+networks:
+  vault_net:
+    driver: overlay
+    attachable: true
+    driver_opts:
+      encrypted: "true"
+
+configs:
+  vault_config:
+    file: ./vault.hcl
+  vault_entrypoint:
+    file: ./config/vault-entrypoint.sh
+
+secrets:
+  vault_unseal_key_1:
+    external: true
+  vault_unseal_key_2:
+    external: true
+  vault_unseal_key_3:
+    external: true
+
+volumes:
+  vault_data:

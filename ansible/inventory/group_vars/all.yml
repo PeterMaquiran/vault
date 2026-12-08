@@ -1,0 +1,15 @@
+---
+vault_addr: "http://127.0.0.1:8200"
+key_shares: 3
+key_threshold: 2
+
+vault_approle_name: vault-agent
+vault_agent_policy_name: agent
+
+# When Vault was initialized before this playbook run (init task skipped):
+# vault_root_token: "hvs.…"
+#
+# When Vault is sealed and you have backups (base64 unseal keys, same order as init):
+# vault_unseal_keys_b64:
+#   - "…"
+#   - "…"

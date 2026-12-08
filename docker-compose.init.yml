@@ -1,0 +1,51 @@
+# First boot / reset only: no Swarm unseal secrets yet (HTTP 501 → Ansible bootstrap).
+# After bootstrap, the playbook redeploys docker-compose.yml (auto-unseal).
+version: "3.8"
+
+services:
+  vault-1:
+    image: hashicorp/vault:1.18
+    command: ["vault", "server", "-config=/vault/config/vault.hcl"]
+    hostname: vault-1
+    networks:
+      - vault_net
+    ports:
+      - target: 8200
+        published: 8200
+        protocol: tcp
+        mode: ingress
+    configs:
+      - source: vault_config
+        target: /vault/config/vault.hcl
+    volumes:
+      - vault_data:/vault/file
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null",
+             "http://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    stop_grace_period: 30s
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.vault == ok
+      restart_policy:
+        condition: any
+        delay: 5s
+
+networks:
+  vault_net:
+    driver: overlay
+    attachable: true
+    driver_opts:
+      encrypted: "true"
+
+configs:
+  vault_config:
+    file: ./vault.hcl
+
+volumes:
+  vault_data:
